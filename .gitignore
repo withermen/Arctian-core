@@ -1,0 +1,36 @@
+# Arctian-core build artifacts
+build/
+*.o
+*.d
+*.bin
+*.elf
+*.img
+*.iso
+*.part
+*.a
+
+# Python
+__pycache__/
+*.pyc
+
+# Logs and temporary files
+*.log
+*.bak
+*.orig
+*.rej
+*.tmp
+*~
+
+# Keys / secrets
+*.pem
+*.key
+*.pfx
+.env
+.id_rsa
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

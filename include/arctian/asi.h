@@ -1,0 +1,616 @@
+/**
+ * Arctian System Interface (ASI) v2
+ * kernel_plus ile desktop/uygulama modulleri arasindaki resmi arayuz.
+ * Modul girisinde RDI bu tabloyu gosterir; ayrica g_asi global'i vardir.
+ */
+#ifndef ARCTIAN_ASI_H
+#define ARCTIAN_ASI_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include "klog.h"
+#include "recover.h"
+#include "posix_gfx.h"
+
+#define ASI_VERSION 2u
+
+#define CAP_NET        (1u << 0)
+#define CAP_FS         (1u << 1)
+#define CAP_DEV        (1u << 2)
+#define CAP_ALL        ((uint32_t)0xFFFFFFFFu)
+#define SANDBOX_EPERM  1
+
+typedef struct {
+    void (*clear)(void);
+    void (*putc)(char c);
+    void (*puts)(const char *s);
+    void (*printf)(const char *fmt, ...);
+} asi_console_t;
+
+typedef struct {
+    uint64_t total;
+    uint64_t used;
+    uint64_t free;
+    uint64_t heap_total;
+    uint64_t heap_used;
+} asi_meminfo_t;
+
+typedef struct {
+    void *(*alloc)(size_t size);
+    void  (*free)(void *ptr);
+    void  (*memset)(void *dst, int c, size_t n);
+    void  (*memcpy)(void *dst, const void *src, size_t n);
+    void  (*info)(asi_meminfo_t *out);
+} asi_mem_t;
+
+typedef struct {
+    int (*read_sectors)(uint32_t lba, uint32_t count, void *buf);
+    int (*write_sectors)(uint32_t lba, uint32_t count, const void *buf);
+    int (*present)(void);
+} asi_storage_t;
+
+typedef struct {
+    int year;
+    int month;
+    int day;
+    int hour;
+    int minute;
+    int second;
+    int weekday;
+} asi_datetime_t;
+
+typedef struct {
+    uint64_t (*ticks_ms)(void);
+    void     (*sleep_ms)(uint32_t ms);
+    int      (*now)(asi_datetime_t *out);
+    int      (*ntp_sync)(uint32_t timeout_ms);
+    uint64_t (*unix_now)(void);
+    /* Unix zamanini sistem saatine yazar (NTP sonucu). RTC'ye de islenir. */
+    void     (*set_unix)(uint32_t unix_sec);
+    /* 0.7 (H3): yerel saat dilimi kaydirmasi (dakika, UTC+3 = 180).
+     * UTC tutulur; gosterilen zaman bu kaydirma ile yereldir. */
+    void     (*set_tz_offset)(int minutes);
+} asi_time_t;
+
+typedef struct {
+    int        (*width)(void);
+    int        (*height)(void);
+    uint32_t  *(*framebuffer)(void);
+    uint32_t   (*rgb)(uint8_t r, uint8_t g, uint8_t b);
+    void       (*present)(void);
+    int        (*set_mode)(int width, int height);
+    /* Kirli bolge sunumu (performans): yalnizca degisen dikdortgen kopyalanir.
+     * TCG'de tam ekran blit saniyeler suruyordu; bu, arayuzu akici yapar. */
+    void       (*present_rect)(int x, int y, int w, int h);
+    /* VSync atomik sayfa cevirme (BGA Y_OFFSET / VirtIO flush / GOP yedegi).
+     * Yapisal ABI icin EN SONA eklendi. */
+    void       (*flip)(void);
+} asi_gfx_t;
+
+typedef struct {
+    int (*mouse_x)(void);
+    int (*mouse_y)(void);
+    int (*mouse_buttons)(void);
+    int (*key_avail)(void);
+    int (*key_pop)(void);   /* event queue'dan scancode/char */
+    int (*mouse_scroll)(void);
+    int (*hotkey_pop)(void);   /* 0=yok, 1=Alt+Tab, 2=Ctrl+Alt+T, 3..8=Ctrl+C/X/V/A/Z/Y */
+    void (*kbd_layout)(int);   /* 0=TR-Q, 1=TR-F, 2=EN-Q */
+    int (*ctrl_down)(void);    /* Ctrl anlik basilmi ise 1 (coklu secim icin) */
+    int (*shift_down)(void);   /* Shift anlik basilmi ise 1 (aralik secim icin) */
+    /* Sol tus basma kenari sayaci. Deger degistiyse iki yoklama arasinda bir
+     * tiklanma olmus demektir; yavas kare hizinda (TCG) kaybolan tiklamalar
+     * bu sayacla yakalanir. Yapisal ABI icin EN SONA eklendi. */
+    uint32_t (*mouse_press_seq)(void);
+    /* v1.1 UTF-8 Turkce klavye girisi (ABI uyumu icin EN SONA eklendi). */
+    uint32_t (*key_pop_cp)(void);
+    int      (*key_pop_utf8)(char out[5]);
+    /* v1.2 Pointer Lock (Mouse Grab) & Alt/Win sorgusu (ABI uyumu icin EN SONA). */
+    void (*mouse_delta)(int *dx, int *dy);
+    int  (*alt_down)(void);
+    int  (*win_down)(void);
+} asi_input_t;
+
+typedef struct {
+    void (*shutdown)(void);
+    void (*reboot)(void);
+
+    /* Biriken disk yazimlarini (write-back onbellek) diske indirir.
+     * Masaustu cerceve dongusunden periyodik cagrilir. */
+    void (*writeback)(void);
+
+    /* ---- Cokme koruma (crash recovery) ----
+     * Uygulama baslatmadan once arctian_setjmp ile bir kurtarma noktasi
+     * kaydedin, ardindan recover_begin(ctx, timeout_ms) cagirin. Uygulama
+     * kodunda olusan CPU istisnasi veya timeout durumunda kernel panic
+     * etmek yerine setjmp noktasina doner (bkz. recover.h).
+     * recover_end: basariyla tamamlaninca cagirilir. */
+    void (*recover_begin)(arctian_recover_t *ctx, uint32_t timeout_ms);
+    void (*recover_end)(void);
+    /* v1.1 UEFI ESP OTA yardimcisi (ABI uyumu icin EN SONA):
+     * elf_data == NULL || elf_size == 0 -> ESP varligini yoklar (0=var, 1=yok).
+     * elf_data != NULL && elf_size > 0  -> \EFI\ARCTIAN\KERNEL.ELF atomik guncelle. */
+    int  (*esp_update_kernel)(const void *elf_data, uint32_t elf_size);
+
+    /* v1.3 Arctian Shield (AV + Ring-3 Siki Izin Kapisi) — ABI uyumu icin EN SONA */
+    int         (*av_is_enabled)(void);
+    void        (*av_set_enabled)(int on);
+    int         (*av_scan_file)(const char *afs_path, char *threat_out, int threat_cap);
+    int         (*av_scan_dir)(const char *dir_path, int *files_scanned, int *threats_found,
+                               char *first_threat_path, int path_cap,
+                               char *first_threat_name, int name_cap);
+    int         (*av_quarantine_file)(const char *afs_path);
+    const char *(*av_get_last_alert)(void);
+
+    int         (*sec_strict_is_enabled)(void);
+    void        (*sec_strict_set_enabled)(int on);
+    void        (*sec_consent_register)(int (*handler)(const char *app_name, int perm_type, const char *target));
+    void        (*sec_consent_drain)(void);
+} asi_system_t;
+
+typedef struct {
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t mode;
+    uint32_t is_dir;
+    uint32_t size;
+} asi_stat_t;
+
+#ifndef AFS_MODE_PROTECTED
+#define AFS_MODE_PROTECTED  0x10000u /* asi_stat_t.mode ust biti: korumali dosya */
+#endif
+
+typedef struct {
+    void    *(*root)(void);
+    void    *(*create)(void *dir, const char *name, int is_dir);
+    void    *(*find)(void *dir, const char *name);
+    int      (*write)(void *file, const void *data, uint32_t size);
+    uint32_t (*read)(void *file, void *buf, uint32_t size);
+    /* Kalici depo icin listeleme/silme (AFS) */
+    int         (*count)(void);
+    const char *(*name)(int idx);
+    uint32_t    (*size)(int idx);
+    int         (*remove)(const char *name);
+
+    /* ---- Klasor (yol tabanli) API. path ornegi: "C:/apps".
+     * Klasor adi '/' ile biter; adlar '/' ile ayrilir. C: kullanici diski
+     * acilista otomatik olusturulur (apps, indirilenler, belgeler,
+     * masaustu, logs). */
+    int         (*mkdir)(const char *path);                       /* 0 = hazir */
+    void       *(*create_in)(const char *path, const char *name, int is_dir);
+    void       *(*find_in)(const char *path, const char *name);
+    uint32_t    (*read_path)(const char *path, void *buf, uint32_t size);
+    int         (*count_dir)(const char *path);
+    int         (*list_dir)(const char *path, int idx, char *out, int cap, int *is_dir);
+
+    int         (*stat)(const char *path, asi_stat_t *out);
+    int         (*stat_handle)(void *file, asi_stat_t *out);
+    int         (*chmod)(const char *path, uint32_t mode);
+    int         (*chown)(const char *path, int uid, int gid);
+    void        (*set_subject)(int uid, int gid);
+    /* Yerel yeniden adlandirma/tasima (0.6): veri kopyalanmaz. */
+    int         (*rename)(const char *from, const char *to);
+
+    /* ---- Butunluk: denetim + onarim. fix=1 ise onarir. ---------- */
+    int         (*fsck)(int fix, int *problems, int *fixed);
+} asi_fs_t;
+
+/* Baglanti turleri */
+#define ASI_LINK_NONE     0
+#define ASI_LINK_ETHERNET 1
+#define ASI_LINK_WIFI     2
+
+/* Wi-Fi durumlari */
+#define ASI_WIFI_OFF        0
+#define ASI_WIFI_CONNECTING 1
+#define ASI_WIFI_CONNECTED  2
+#define ASI_WIFI_FAILED     3
+
+#define ASI_SOCK_STREAM  1
+#define ASI_SOCK_DGRAM   2
+#define ASI_SOCK_MAX     8
+
+typedef struct {
+    char ssid[33];
+    int  rssi;    /* -30 (guclu) .. -90 (zayif) */
+    int  secure;  /* 1 = sifre gerekli */
+} asi_wifi_net_t;
+
+/* Arka plan ag isi tamamlandiginda UI baglaminda cagrilir. */
+typedef void (*asi_net_done_t)(int status, void *user);
+
+typedef struct {
+    int  (*present)(void);
+    int  (*send)(const void *data, uint32_t len);
+    int  (*recv)(void *buf, uint32_t maxlen);
+    int  (*has)(void);
+    void (*mac)(uint8_t out[6]);
+
+    /* ---- Baglanti (netlink) ---- */
+    int  (*link_type)(void);        /* ASI_LINK_* */
+    int  (*link_up)(void);          /* 1/0 */
+    void (*ip)(uint8_t out[4]);
+    void (*netmask)(uint8_t out[4]);
+    void (*gateway)(uint8_t out[4]);
+    void (*dns)(uint8_t out[4]);
+    int  (*configured)(void);
+    int  (*autoconfig)(void);       /* IP ata (ethernet/dhcp) */
+
+    /* ---- Wi-Fi ---- */
+    int  (*wifi_hw)(void);          /* 1 = fiziksel wifi karti var */
+    int  (*wifi_scan)(asi_wifi_net_t *out, int max);
+    int  (*wifi_connect)(const char *ssid, const char *pass);
+    int  (*wifi_disconnect)(void);
+    int  (*wifi_state)(void);       /* ASI_WIFI_* */
+    const char *(*wifi_ssid)(void); /* bagli SSID veya "" */
+
+    /* ---- Uygulama ag API (tarayici icin) ---- */
+    void (*poll)(void);             /* ipv4_poll + tcp_poll */
+    int  (*dns_resolve)(const char *host, uint8_t out_ip[4]);
+    int  (*tcp_connect)(const uint8_t ip[4], uint16_t port);
+    int  (*tcp_send)(int conn, const void *data, uint32_t len);
+    int  (*tcp_recv)(int conn, void *buf, uint32_t maxlen);
+    int  (*tcp_close)(int conn);
+    int  (*tcp_state)(int conn);
+    const char *(*http_get)(const char *url, uint32_t *len_out); /* govde veya NULL */
+
+    /* ---- HTTPS (TLS 1.3, mbedTLS) ---- */
+    const char *(*https_get)(const char *url, uint32_t *len_out); /* govde veya NULL */
+
+    /* ---- Akisli buyuk dosya indirme (sabit tampon kullanmaz) ----
+     * Govde dst'ye yazilir; cap = basliklar + govde icin ayrilan alan.
+     * Donus 0 ise *len_out = govde uzunlugu. https:// de desteklenir. */
+    int (*download)(const char *url, void *dst, uint32_t cap, uint32_t *len_out);
+
+    /* ---- Arka plan (fiber) ag isleri: arayuzu bloklamaz ----
+     * fn kendi yigini uzerinde calisir ve icindeki ag cagrilari
+     * ipv4_poll icinde gönüllü olarak yield eder. Is bitince done,
+     * UI karesi icinde cagrilir. Ayni anda tek is calisir.
+     * Donus 0 = kabul, -1 = mesgul/eslenemedi. */
+    int  (*submit)(void (*fn)(void *), asi_net_done_t done, void *user);
+    int  (*busy)(void);             /* 1 = arka plan isi suruyor */
+    void (*service)(void);          /* her karede cagrilir; isi ilerletir */
+
+    /* Son getirmenin nihai (yonlendirme sonrasi) URL'si. ABI uyumu icin
+     * yapinin SONUNDA tutulur. */
+    const char *(*last_url)(void);
+
+    /* JS document.cookie tarafindan yazilan cerezi cekirdek deposuna ekler.
+     * host: guncel sayfa ana bilgisayari; name/value: cerez adi ve degeri. */
+    void (*cookie_set)(const char *host, const char *name, const char *value);
+
+    /* ---- Soket API (BSD benzeri) ----
+     * type: ASI_SOCK_STREAM (TCP) veya ASI_SOCK_DGRAM (UDP).
+     * fd: 0..ASI_SOCK_MAX-1; hata -1. bind/connect/send/recv/close. */
+    int  (*sock_socket)(int type);
+    int  (*sock_bind)(int fd, const uint8_t ip[4], uint16_t port);
+    int  (*sock_listen)(int fd);
+    int  (*sock_accept)(int fd);
+    int  (*sock_connect)(int fd, const uint8_t ip[4], uint16_t port);
+    int  (*sock_send)(int fd, const void *data, uint32_t len);
+    int  (*sock_recv)(int fd, void *buf, uint32_t maxlen);
+    int  (*sock_close)(int fd);
+    int  (*sock_state)(int fd);
+    int  (*sock_port)(int fd);
+
+    /* cookie_set'in secure bayrakli hali (ABI icin yapinin sonunda).
+     * secure=1 cerez yalnizca TLS baglantilarina gonderilir. */
+    void (*cookie_set2)(const char *host, const char *name, const char *value,
+                        int secure);
+
+    /* Indirilecek URL'nin govde boyunu HEAD ile sorar; buyuk paketlerde
+     * tamponu bastan dogru boyutta ayirmak icin. Donus 0 = *size_out
+     * gecerli; -1 = sunucu boy vermedi ya da desteklenmiyor. ABI sonda. */
+    int (*dl_size)(const char *url, uint32_t *size_out);
+
+    /* 0.8.2: cekirdek guncellemesi icin akisli indirme. Govde ara tampona
+     * alinmadan dogrudan lba'dan baslayan disk sektorlerine yazilir; boylece
+     * HTTPS tampon siniri (320K) asilir. *out_size govde boyu, *out_crc govde
+     * CRC32 (IEEE). 0 = basarili; <0 hata (-2 boyut siniri, -5 eski disk
+     * duzeni). Eski duzen disklerde (AFS tabani 20000) B bolgesi kullanici
+     * verine denk geldigi icin yazim reddedilir. ABI icin yapinin sonunda. */
+    int (*download_raw)(const char *url, uint32_t lba,
+                        uint32_t *out_size, uint32_t *out_crc);
+
+    /* Tam HTTP/HTTPS istek API'si (GET/POST/PUT/PATCH/DELETE + ozel basliklar
+     * + gzip/deflate otomatik acma). ABI uyumu icin yapinin EN SONUNDA. */
+    const char *(*http_request)(const char *method, const char *url,
+                                const char *content_type, const char *extra_headers,
+                                const void *body, uint32_t body_len,
+                                int *status_out, uint32_t *len_out);
+
+    /* Kalici cerez diski icin cekirdek cerez deposunu disa aktarir. */
+    uint32_t (*cookie_export)(char *out, uint32_t cap);
+
+    /* RFC 6455 WebSocket (ws:// ve wss://) — ABI uyumu icin EN SONDA. */
+    int  (*ws_open)(const char *url);
+    int  (*ws_send)(int id, const void *data, uint32_t len, int is_binary);
+    int  (*ws_recv)(int id, void *buf, uint32_t cap, int *is_binary_out);
+    int  (*ws_state)(int id);
+    void (*ws_close)(int id);
+} asi_net_t;
+
+#define ASI_PROC_FLAG_IDLE  (1u << 0)
+#define ASI_PROC_FLAG_POSIX (1u << 1)
+#define ASI_PROC_FLAG_APP   (1u << 2)
+
+typedef struct {
+    int      pid;
+    int      ppid;
+    int      state;
+    int      exit_code;
+    uint32_t caps;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t cpu_ticks;
+    char     name[32];
+    /* v1.1 gercek surec metrikleri (ABI uyumu icin EN SONA) */
+    uint32_t ram_kb;
+    uint64_t io_bytes;
+    uint64_t net_bytes;
+    uint32_t flags;      /* ASI_PROC_FLAG_* */
+    uint32_t is_idle;    /* 1 = idle thread / bosta gecen surec */
+} asi_proc_info_t;
+
+#define ASI_OOM_OK          0
+#define ASI_OOM_LOW         1
+#define ASI_OOM_CRITICAL    2
+
+#define ASI_OOM_KIND_NATIVE 0
+#define ASI_OOM_KIND_WLF    1
+#define ASI_OOM_KIND_POSIX  2
+
+typedef struct {
+    int      pid;
+    uint32_t ram_kb;
+    uint8_t  frozen;
+    uint8_t  kind;       /* ASI_OOM_KIND_* */
+    uint8_t  reserved[2];
+    char     name[32];
+} asi_oom_app_t;
+
+typedef struct {
+    int  (*spawn)(const char *name, void (*entry)(void *), void *arg);
+    int  (*fork)(const char *name, void (*entry)(void *), void *arg);
+    int  (*exec)(void (*entry)(void *), void *arg);
+    void (*exit)(int code);
+    int  (*wait)(int pid, int *code);
+    int  (*kill)(int pid);
+    int  (*getpid)(void);
+    int  (*getppid)(void);
+    int  (*count)(void);
+    int  (*info)(int i, int *pid, char *name, int cap, int *state, int *ppid, int *code);
+    int  (*app_open)(const char *title);
+    void (*app_close)(int pid, int code);
+    int  (*reap)(int *code_out);
+
+    int      (*app_open_caps)(const char *title, uint32_t caps);
+    uint32_t (*caps_of)(int pid);
+
+    int      (*info_ex)(int i, asi_proc_info_t *out);
+    uint32_t (*sys_ticks)(void);
+
+    /* ---- OOM Basinc & Dondurma/Cozme Motoru (ABI icin EN SONA) ---- */
+    int  (*oom_state)(void);
+    void (*oom_freeze_apps)(void);
+    void (*oom_thaw_apps)(void);
+    int  (*oom_list_apps)(asi_oom_app_t *out, int max_out);
+    int  (*oom_kill_app)(int pid);
+} asi_proc_t;
+
+typedef struct {
+    int (*selftest)(void);
+    int (*thread_count)(void);
+    int (*shm_count)(void);
+    int (*pipe_test)(void);
+} asi_lab_t;
+
+typedef struct {
+    void     (*enter)(int pid);
+    void     (*leave)(void);
+    uint32_t (*current)(void);
+    int      (*check)(uint32_t cap);
+    int      (*last_error)(void);
+    int      (*selftest)(void);
+    void     (*set_uid)(int uid, int gid);
+    uint32_t (*uid)(void);
+    uint32_t (*gid)(void);
+
+    /* ---- 0.7: ozne + kapi ----
+     * Masaustu bunlari cagirir; durum cekirdekte (kernel_plus) tutulur ki
+     * dosya kapisi ayni kaynagi gorsun. Yapisal ABI icin EN SONA eklendi. */
+    void        (*subject_begin)(const char *id, const char *title,
+                                 const char *home, int trusted);
+    void        (*subject_end)(void);
+    const char *(*subject_id)(void);
+    const char *(*subject_title)(void);
+    const char *(*subject_home)(void);
+    int         (*subject_trusted)(void);
+    int         (*subject_active)(void);
+    void        (*dispatch_begin)(void);
+    void        (*dispatch_end)(void);
+    int         (*dispatch_active)(void);
+    int         (*set_policy)(int (*fn)(const char *path, int is_write));
+    /* v1.1 aktif oturum kullanici kimligi (ABI uyumu icin EN SONA) */
+    void        (*set_user)(uint16_t uid, uint16_t gid);
+} asi_sandbox_t;
+
+typedef struct {
+    int      (*present)(void);
+    int      (*play_wav)(const void *data, uint32_t len);
+    void     (*stop)(void);
+    int      (*is_playing)(void);
+    int      (*set_volume)(int percent);
+    int      (*volume)(void);
+    void     (*service)(void);
+    const char *(*last_error)(void);
+    uint32_t (*sample_rate)(void);
+} asi_audio_t;
+
+typedef struct {
+    int         (*present)(void);
+    int         (*unlocked)(void);
+    int         (*unlock)(const char *pass);
+    int         (*setup)(const char *pass);
+    int         (*disable)(const char *pass);
+    const char *(*status)(void);
+} asi_crypt_t;
+
+/* ---- Guvenlik duvari (firewall) ----
+ * Yon: 1 = gelen, 2 = giden, 3 = her ikisi. Protokol: 0 = hepsi, 6 = TCP,
+ * 17 = UDP. Eylem: 0 = engelle, 1 = izin ver. Kural eslesmezse varsayilan
+ * izin'dir; amac istenmeyen portlari acikca kapatmaktir. */
+#define ASI_FW_MAX_RULES 32
+#define ASI_FW_NAME_MAX  24
+
+#define ASI_FW_DIR_IN   1
+#define ASI_FW_DIR_OUT  2
+#define ASI_FW_DIR_ANY  3
+
+#define ASI_FW_PROTO_ANY 0
+#define ASI_FW_PROTO_TCP 6
+#define ASI_FW_PROTO_UDP 17
+
+#define ASI_FW_DENY  0
+#define ASI_FW_ALLOW 1
+
+typedef struct {
+    char     name[ASI_FW_NAME_MAX];
+    uint8_t  dir;       /* ASI_FW_DIR_* */
+    uint8_t  proto;     /* ASI_FW_PROTO_* */
+    uint8_t  action;    /* ASI_FW_DENY / ASI_FW_ALLOW */
+    uint8_t  enabled;   /* 1 = kural aktif */
+    uint8_t  ip[4];     /* hedef/kaynak IP; 0.0.0.0 = hepsi */
+    uint8_t  mask[4];   /* ag maskesi; hepsi sifir = hepsi */
+    uint16_t port_lo;   /* 0 (ve port_hi 0) = hepsi */
+    uint16_t port_hi;   /* tek port icin port_lo'ya esit */
+    uint32_t hits;      /* eslesme sayaci (cekirdek gunceller) */
+} asi_fw_rule_t;
+
+typedef struct {
+    int (*enabled)(void);
+    int (*set_enabled)(int on);
+    int (*count)(void);
+    int (*rule)(int idx, asi_fw_rule_t *out);   /* 0 = ok, -1 = yok */
+    int (*add)(const asi_fw_rule_t *r);         /* >=0 = yeni kuralin sirasi */
+    int (*remove)(int idx);
+    int (*clear)(void);
+    int (*save)(void);
+    int (*load)(void);
+    int (*selftest)(void);
+} asi_firewall_t;
+
+/* ---- Guc yonetimi / pil ---- */
+#define ASI_POWER_AC      0
+#define ASI_POWER_BATTERY 1
+
+typedef struct {
+    int  (*source)(void);        /* ASI_POWER_AC / ASI_POWER_BATTERY */
+    int  (*percent)(void);       /* 0..100, -1 bilinmiyor */
+    int  (*present)(void);       /* 1 = pil takili */
+    int  (*charging)(void);      /* 1 = sarj oluyor */
+    int  (*minutes)(void);       /* kalan sure (dk), -1 bilinmiyor */
+    int  (*acpi)(void);          /* 1 = ACPI tablolari bulundu */
+    void (*sleep)(void);         /* uyku (tus/fare ile uyanir) */
+    /* v1.1 parlaklik kontrolu (ABI uyumu icin EN SONA) */
+    int  (*brightness_get)(void);
+    int  (*brightness_set)(int percent);
+} asi_power_t;
+
+typedef struct {
+    int  (*submit)(const char *name, const void *data, uint32_t len);
+    int  (*count)(void);
+    int  (*info)(int i, int *id, char *name, int cap, uint32_t *len);
+    int  (*cancel)(int id);
+    int  (*process)(void);
+    int  (*last_path)(char *out, int cap);
+} asi_spool_t;
+
+typedef struct {
+    void (*write)(int level, const char *tag, const char *msg);
+    int  (*count)(void);
+    int  (*get)(int i, klog_entry_t *out);
+    void (*clear)(void);
+    int  (*flush)(void);
+} asi_log_t;
+
+typedef struct {
+    int         (*count)(void);
+    const char *(*name)(int i);
+    const char *(*status)(int i);
+} asi_dev_t;
+
+/* ---- Izole .wlf calistirma (B2) ----
+ * Masaustu (guvenilir, CPL0) bir .wlf imajini buradan calistirir; cekirdek
+ * imaji dogrular, ayri PML4 + ring 3'te yurutur. image/size cekirdek
+ * isaretcisidir (masaustu tamponu). Donus: >=0 uygulama cikis kodu,
+ * <0 hata (wlf_abi.h). Yapisal ABI icin EN SONA eklendi. */
+typedef struct {
+    int (*run_image)(const void *image, uint32_t size);
+    /* B3: EN SONA eklenir. run_image_body: pencere govdesiyle izole
+     * calistirma (GUI koprusu etkin). api_for_body: masaustu tarafindan
+     * doldurulur, wolf_api_t* doner. event_push: LVGL olayini izole
+     * uygulamanin olay kuyruguna iter (1 = tuketildi, 0 = izole degil).
+     * broker_drain: masaustu dongusu her turda cagirir; bekleyen GUI
+     * cagrilarini LVGL baglaminda yurutur. app_exited: izole uygulama
+     * cikisinda pencere kapatma icin. */
+    int   (*run_image_body)(const void *image, uint32_t size, void *body);
+    void *(*api_for_body)(void *body);
+    int   (*event_push)(void *body, uint64_t cb, uint64_t user,
+                        int64_t wid, int64_t kind);
+    void  (*broker_drain)(void);
+    void  (*app_exited)(void *body);
+} asi_wlf_t;
+
+/* ---- POSIX Ring-3 ELF64 & Grafik Koprusu ---- */
+typedef struct {
+    int  (*spawn_elf_path)(const char *path, char *const argv[], int argc);
+    int  (*spawn_elf_mem)(const char *name, const uint8_t *elf, uint64_t size,
+                          char *const argv[], int argc);
+    int  (*wait_pid)(int pid, int *exit_code_out);
+    void (*gfx_register_desktop)(
+              void *(*on_open)(int win_id, const char *title, uint32_t w, uint32_t h),
+              void  (*on_blit)(void *handle, int win_id, int32_t x, int32_t y, int32_t w, int32_t h),
+              void  (*on_close)(void *handle));
+    int  (*gfx_copy_rect)(int win_id, uint32_t *dst_argb, uint32_t dst_stride_px,
+                          int32_t x, int32_t y, int32_t w, int32_t h);
+    void (*gfx_push_event)(int win_id, const arctian_gfx_event_t *ev);
+    void (*gfx_drain)(void);
+    /* v1.1 Dinamik pencere boyutlandirma & sistem panosu (ABI uyumu icin EN SONA) */
+    int      (*gfx_resize)(int win_id, uint32_t w, uint32_t h);
+    uint32_t (*clip_seq)(void);
+    int      (*clip_get)(char *out, uint32_t cap);
+    void     (*clip_set)(const char *str, uint32_t len, uint32_t *seq_out);
+    /* v1.2 Pencere bayraklari (MAXIMIZED | MOUSE_GRAB) (ABI uyumu icin EN SONA) */
+    void     (*gfx_register_set_flags)(void (*on_set_flags)(void *handle, uint32_t flags));
+} asi_posix_t;
+
+typedef struct {
+    uint32_t        version;   /* ASI_VERSION */
+    asi_console_t  *console;
+    asi_mem_t      *mem;
+    asi_storage_t  *storage;
+    asi_time_t     *time;
+    asi_gfx_t      *gfx;
+    asi_input_t    *input;
+    asi_system_t   *system;
+    asi_fs_t       *fs;
+    asi_net_t      *net;
+    asi_proc_t     *proc;
+    asi_lab_t      *lab;
+    asi_sandbox_t  *sandbox;
+    asi_audio_t    *audio;
+    asi_crypt_t    *crypt;
+    asi_firewall_t *firewall;
+    asi_power_t    *power;
+    asi_spool_t    *spool;
+    asi_log_t      *log;
+    asi_dev_t      *dev;
+    asi_wlf_t      *wlf;      /* B2: izole .wlf yurutucu */
+    asi_posix_t    *posix;    /* Ring-3 POSIX/ELF64 + grafik koprusu (EN SONA) */
+} asi_t;
+
+/* kernel_plus tarafindan doldurulur; tum moduller erisir. */
+extern asi_t *g_asi;
+
+#endif /* ARCTIAN_ASI_H */
