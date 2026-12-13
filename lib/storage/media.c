@@ -10,7 +10,7 @@
 #include "amod.h"
 #include "kernel.h"
 #include "slot.h"
-#include "../boot/uefi/uefi_info.h"
+#include "../../boot/uefi/uefi_info.h"
 
 #define BOOT_MEDIA_ADDR      0x7100
 #define UEFI_RAM_LBA_BASE    0xF0000000u

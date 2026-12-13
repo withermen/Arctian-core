@@ -1,4 +1,4 @@
-# Arctian-core - UI-free modular x86-64 kernel build
+# Arctian-core - UI-free modular x86-64 & AArch64 kernel build
 
 .DEFAULT_GOAL := all
 
@@ -47,24 +47,28 @@ COMMON = -std=gnu11 -m64 -ffreestanding -nostdlib -nostartfiles -nodefaultlibs \
 
 CORE_INCLUDES = -Iinclude/arctian -Imain_kernel -Ikernel_plus/drivers -Ikernel_plus/net \
                 -Ikernel_plus/tls -Ikernel_plus/posix -Ikernel_plus/system \
-                -Ilib -Ithird_party -Ithird_party/mbedtls/include
+                -Ilib -Ilib/core -Ilib/drivers -Ilib/storage -Ilib/fs \
+                -Ilib/crypto -Ilib/wolf -Ithird_party -Ithird_party/mbedtls/include
 
 -include $(shell find $(BUILD) -name '*.d' 2>/dev/null)
 
-LIB_SRCS = lib/util.c lib/console.c lib/printf.c lib/alloc.c lib/storage.c \
-           lib/serial.c lib/sbio.c lib/atapi.c lib/iso9660.c lib/media.c lib/fs.c lib/mmio.c \
-           lib/blockdev.c lib/blk_ata.c lib/blk_ahci.c lib/blk_nvme.c lib/afs.c lib/fat32.c lib/klog.c \
-           lib/netdev.c lib/diag.c lib/ec.c
+LIB_SRCS = lib/core/util.c lib/core/console.c lib/core/printf.c lib/core/alloc.c \
+           lib/core/sbio.c lib/core/klog.c lib/core/diag.c \
+           lib/drivers/serial.c lib/drivers/atapi.c lib/drivers/mmio.c \
+           lib/drivers/blk_ata.c lib/drivers/blk_ahci.c lib/drivers/blk_nvme.c \
+           lib/drivers/netdev.c lib/drivers/ec.c \
+           lib/storage/storage.c lib/storage/media.c lib/storage/blockdev.c \
+           lib/fs/iso9660.c lib/fs/fs.c lib/fs/afs.c lib/fs/fat32.c
 
 MAIN_C   = $(filter-out main_kernel/wlf_user.c main_kernel/vmm_space.c,$(wildcard main_kernel/*.c)) $(LIB_SRCS)
 MAIN_ASM = $(filter-out main_kernel/isr.asm,$(wildcard main_kernel/*.asm))
 ISR_STUB_OBJ = $(BUILD)/main_kernel/isr_stubs.o
-RECOVER_OBJ  = $(BUILD)/lib/recover.o
+RECOVER_OBJ  = $(BUILD)/lib/core/recover.o
 
 KP_C = kernel_plus/init.c main_kernel/idt.c main_kernel/isr.c main_kernel/paging.c \
        main_kernel/syscall.c main_kernel/pic.c \
        main_kernel/loader.c main_kernel/vmm_space.c main_kernel/wlf_user.c \
-       $(LIB_SRCS) lib/mbedtls_port.c \
+       $(LIB_SRCS) lib/crypto/mbedtls_port.c \
        $(wildcard kernel_plus/drivers/*.c) \
        $(wildcard kernel_plus/net/*.c) \
        $(wildcard kernel_plus/tls/*.c) \
@@ -151,7 +155,7 @@ $(BUILD)/kernel_plus/kernel_plus.bin: $(BUILD)/kernel_plus/kernel_plus.elf
 	$(OBJCOPY) -O binary $< $@
 
 # --- AP trampoline (SMP) ---
-AP_TRAMP_BIN = build/ap_trampoline.bin
+AP_TRAMP_BIN = $(OUT_DIR)/ap_trampoline.bin
 
 $(AP_TRAMP_BIN): kernel_plus/system/ap_trampoline.asm
 	@mkdir -p $(dir $@)
@@ -193,3 +197,63 @@ qemu-iso: pack
 
 clean:
 	rm -rf $(OUT_DIR)
+
+# --- Raspberry Pi 4 (BCM2711 AArch64, UI-free) -----------------------------
+AARCH64_CC      ?= aarch64-linux-gnu-gcc
+AARCH64_LD      ?= aarch64-linux-gnu-ld
+AARCH64_OBJCOPY ?= aarch64-linux-gnu-objcopy
+AARCH64_LIBGCC   = $(shell $(AARCH64_CC) -print-libgcc-file-name)
+
+RPI4_DIR        = arch/aarch64
+RPI4_BUILD      = $(OUT_DIR)/rpi4
+RPI4_OBJ_DIR    = $(RPI4_BUILD)/obj
+RPI4_ELF        = $(RPI4_BUILD)/kernel8.elf
+RPI4_KERNEL     = $(RPI4_BUILD)/kernel8.img
+RPI4_IMG        = $(OUT_DIR)/arctian-$(VERSION_STR)-rpi4.img
+
+RPI4_CFLAGS = -std=gnu11 -ffreestanding -nostdlib -nostartfiles -nodefaultlibs \
+              -Wall -Wextra -Werror -O2 -mgeneral-regs-only \
+              -fno-pic -fno-asynchronous-unwind-tables -fno-stack-protector \
+              -DNDEBUG -MMD -MP $(VERSION_CFLAGS) $(EXTRA_CFLAGS) \
+              -I$(RPI4_DIR) -Iinclude/arctian -Ilib/core
+
+RPI4_C_SRCS = $(sort $(wildcard $(RPI4_DIR)/*.c))
+RPI4_S_SRCS = $(sort $(wildcard $(RPI4_DIR)/*.S))
+RPI4_OBJS   = $(patsubst $(RPI4_DIR)/%.c,$(RPI4_OBJ_DIR)/%.o,$(RPI4_C_SRCS)) \
+              $(patsubst $(RPI4_DIR)/%.S,$(RPI4_OBJ_DIR)/%.o,$(RPI4_S_SRCS))
+
+-include $(shell find $(RPI4_OBJ_DIR) -name '*.d' 2>/dev/null)
+
+.PHONY: rpi4 rpi4-img qemu-rpi4
+
+$(RPI4_OBJ_DIR)/%.o: $(RPI4_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(AARCH64_CC) $(RPI4_CFLAGS) -c -o $@ $<
+
+$(RPI4_OBJ_DIR)/%.o: $(RPI4_DIR)/%.S
+	@mkdir -p $(dir $@)
+	$(AARCH64_CC) $(RPI4_CFLAGS) -c -o $@ $<
+
+$(RPI4_ELF): $(RPI4_OBJS) $(RPI4_DIR)/linker.ld
+	@mkdir -p $(dir $@)
+	$(AARCH64_LD) -nostdlib --no-warn-rwx-segments -T $(RPI4_DIR)/linker.ld -o $@ $(RPI4_OBJS) $(AARCH64_LIBGCC)
+
+$(RPI4_KERNEL): $(RPI4_ELF)
+	$(AARCH64_OBJCOPY) -O binary $< $@
+
+rpi4: $(RPI4_KERNEL)
+
+$(RPI4_IMG): $(RPI4_KERNEL) boot/rpi4/config.txt tools/mk_rpi4_img.py \
+             boot/rpi4/firmware/start4.elf boot/rpi4/firmware/fixup4.dat \
+             boot/rpi4/firmware/bcm2711-rpi-4-b.dtb \
+             $(wildcard boot/rpi4/firmware/brcm/*)
+	python3 tools/mk_rpi4_img.py \
+	    --kernel $(RPI4_KERNEL) \
+	    --config boot/rpi4/config.txt \
+	    --fw-dir boot/rpi4/firmware \
+	    --out $@
+
+rpi4-img: $(RPI4_IMG)
+
+qemu-rpi4: $(RPI4_KERNEL)
+	qemu-system-aarch64 -M raspi4b -kernel $(RPI4_KERNEL) -serial stdio
